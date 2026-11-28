@@ -56,6 +56,8 @@ details{font:13px system-ui,sans-serif;margin-top:12px}pre{white-space:pre-wrap;
 <p class="note">Build Logic coordinates: X and Z are the ground plane; Y is height. The generator converts its design height into world Y automatically.</p>
 <div class="chk"><input id="hollow" type="checkbox" checked><label for="hollow" style="margin:0">Hollow (skip hidden inner blocks)</label></div>
 <div class="chk"><input id="flipPaneFacing" type="checkbox"><label for="flipPaneFacing" style="margin:0">Reverse automatic pane facing (fallback if windows still look sideways)</label></div>
+<label for="stairTurn">Stair facing offset (fallback if stairs point the wrong way)</label>
+<select id="stairTurn"><option value="0">0 (default)</option><option value="1">1 (quarter turn)</option><option value="2">2 (half turn)</option><option value="3">3 (three-quarter turn)</option></select>
 <div class="row" style="margin-top:14px"><button id="go" type="button">Generate</button><button class="alt" id="reset" type="button">Start over</button></div>
 <p class="note">After a result, type a change (like "make the towers taller") and press Generate to refine it. Your key is passed through this site's server to the AI service and is not stored on the server. Get a free key at console.groq.com or openrouter.ai.</p>
 <p class="note" id="ver"></p>
@@ -140,13 +142,14 @@ const num=v=>Number.isFinite(+v)?Math.round(+v):null;
 function voxelize(spec,W,D,H,maxCells,requestText=""){
   const v=new Map(),key=(x,y,z)=>(x*256+y)*64+z;
   let outside=0,filteredDecor=0,houseFurnitureAdded=0;
-  const unknownBlocks=new Set(),specials=[];
+  const unknownBlocks=new Set(),specials=[],stairParts=[];
   const wantsHouse=/\b(house|home|cottage|cabin|bungalow)\b/i.test(requestText);
   const wantsSign=/\b(sign|signs|signage|label|labels|lettering|write on|text on|welcome sign)\b/i.test(requestText);
   const wantsTable=/\b(table|tables|dining table|coffee table|desk)\b/i.test(requestText);
   const wantsChairs=/\b(chair|chairs|seating|furniture|furnished|sofa|couch|stool)\b/i.test(requestText);
   const wantsFurniture=wantsChairs||wantsTable;
   const wantsTorch=/\b(torch|torches|lighting|lights|lit|lamp|lamps)\b/i.test(requestText);
+  const wantsTwoStory=/\b(2|two|second|2nd|double)[\s-]*(floors?|stor(?:e)?y|stories|storeys|levels?)\b|\bupstairs\b|\bsecond floor\b/i.test(requestText);
   const put=(x,y,z,col,air,blockType="Block",rotation=null,value="",saveColor=col)=>{
     if(x<0||y<0||z<0||x>=W||y>=D||z>=H){outside++;return}
     if(air)v.delete(key(x,y,z));
@@ -183,6 +186,9 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
     else if(s==="cylinder"){const cx=num(p.cx),cy=num(p.cy),z=num(p.z),r=num(p.r),h=num(p.h);
       if([cx,cy,z,r,h].some(n=>n===null)||r<1)continue;
       for(let i=-r;i<=r;i++)for(let j=-r;j<=r;j++)if(i*i+j*j<=r*r+r*.5)for(let k=0;k<Math.min(h,64);k++)put(cx+i,cy+j,z+k,col,air)}
+    else if(s==="stairs"){const x=num(p.x),y=num(p.y),z=num(p.z),steps=num(p.steps),width=num(p.width)||1,dir=String(p.dir||"+y");
+      if([x,y,z,steps].some(n=>n===null)||steps<1||!/^[+-][xy]$/.test(dir))continue;
+      stairParts.push({x,y,z:Math.max(1,z),steps:Math.min(steps,40),width:Math.max(1,Math.min(3,width)),dir,col})}
   }
 
   const isOrdinary=(x,y,z)=>{
@@ -202,6 +208,28 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
   };
   let houseBounds=null,houseWallTop=0,houseFrontY=null,houseBackY=null,houseLeftX=null,houseRightX=null;
   let houseAdded=0,houseWindowsAdded=0,doorRepairs=0,paneRotationsFixed=0,panesSkipped=0;
+  let twoStory=false,floor2Z=4,stairsAdded=0,stairsSkipped=0;
+  const stairCols=new Set();
+  // A real staircase: each step is one block further along the direction of
+  // travel AND one block higher. Solid support is filled under every step and
+  // the ceiling above is cleared so the player can walk up through the floor.
+  const DIRS={"+x":[1,0],"-x":[-1,0],"+y":[0,1],"-y":[0,-1]};
+  const STAIR_YAW={"+y":0,"+x":1,"-y":2,"-x":3};
+  function addStairs(sx,sy,sz,dir,steps,width,col){
+    const d=DIRS[dir];if(!d)return 0;
+    const turn=typeof document!=="undefined"?(+(document.getElementById("stairTurn")||{}).value||0):0;
+    const yaw=(STAIR_YAW[dir]+turn)%4,px=d[0]?0:1,py=d[1]?0:1;
+    let n=0;
+    for(let i=0;i<steps;i++)for(let w=0;w<width;w++){
+      const x=sx+d[0]*i+px*w,y=sy+d[1]*i+py*w,z=sz+i;
+      if(x<0||y<0||z<0||x>=W||y>=D||z>=H){outside++;continue}
+      for(let k=sz;k<z;k++)putOrdinary(x,y,k,col);
+      for(let k=1;k<=2;k++){const kk=key(x,y,z+k);if(v.has(kk)&&v.get(kk)[4]==="Block")v.delete(kk)}
+      specials.push({x,y,z,col:col.slice(),type:"Stair",rotation:[0,yaw,0],value:"",saveColor:null,wallAxis:""});
+      stairCols.add(x+","+y);n++;
+    }
+    return n;
+  }
 
   // For a normal window/door, the two wall cells immediately to either side
   // identify the direction in which the wall runs. We inspect only those
@@ -259,7 +287,8 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
       if(maxX-minX>=4&&maxY-minY>=4){
         houseBounds={minX,maxX,minY,maxY};
         const existingTop=Math.max(1,...[...v.values()].filter(c=>c[4]==="Block").map(c=>c[2]));
-        houseWallTop=Math.max(2,Math.min(4,Math.max(3,existingTop-1),H-2));
+        twoStory=wantsTwoStory&&H>=11;
+        houseWallTop=twoStory?7:Math.max(2,Math.min(4,Math.max(3,existingTop-1),H-2));
         const wallColor=sampleWallColor();
         // Detect whether each exterior wall is on the floor edge or inset by
         // one cell. The line with the most existing wall cells is selected.
@@ -292,6 +321,10 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
             if(!isOrdinary(houseLeftX,y,h)){putOrdinary(houseLeftX,y,h,wallColor);houseAdded++;}
             if(!isOrdinary(houseRightX,y,h)){putOrdinary(houseRightX,y,h,wallColor);houseAdded++;}
           }
+        }
+        // Second floor: ground walls z=1-3, slab at z=4, upper walls z=5-7.
+        if(twoStory)for(let x=minX;x<=maxX;x++)for(let y=minY;y<=maxY;y++){
+          if(!isOrdinary(x,y,floor2Z)){putOrdinary(x,y,floor2Z,wallColor);houseAdded++;}
         }
         // A stepped gable roof runs along the depth of the house. Keep it
         // within the requested height and preserve all existing roof details.
@@ -345,11 +378,28 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
       {x:frontWinX,y:houseFrontY,z:winZ,axis:"x"},
       {x:houseRightX,y:sideWinY,z:winZ,axis:"y"}
     ];
+    if(twoStory)candidates.push({x:frontWinX,y:houseFrontY,z:floor2Z+2,axis:"x"},{x:houseRightX,y:sideWinY,z:floor2Z+2,axis:"y"});
     for(const w of candidates){
       if(w.x<0||w.y<0||w.x>=W||w.y>=D)continue;
       specials.push({x:w.x,y:w.y,z:w.z,col:[155,195,210],type:"Pane",rotation:wallRotation(w.axis,"Pane"),value:"",saveColor:null,wallAxis:w.axis});
       houseWindowsAdded++;
     }
+  }
+
+  // Stairs. A two-floor house gets a generator-built staircase along an
+  // interior wall plus an opening in the second floor; model-placed Stair
+  // blocks are discarded because they tend to be stacked straight up.
+  if(wantsHouse&&houseBounds&&houseFrontY!==null&&twoStory){
+    for(let i=specials.length-1;i>=0;i--)if(specials[i].type==="Stair")specials.splice(i,1);
+    const ix0=Math.min(houseLeftX,houseRightX)+1,ix1=Math.max(houseLeftX,houseRightX)-1,
+      iy0=Math.min(houseFrontY,houseBackY)+1,iy1=Math.max(houseFrontY,houseBackY)-1;
+    const stairColor=[130,100,70];
+    let n=0;
+    if(iy1-iy0+1>=5)n=addStairs(ix0,iy0,1,"+y",4,1,stairColor);
+    else if(ix1-ix0+1>=5)n=addStairs(ix0,iy1,1,"+x",4,1,stairColor);
+    stairsAdded+=n;if(!n)stairsSkipped=1;
+  }else{
+    for(const sp of stairParts)stairsAdded+=addStairs(sp.x,sp.y,sp.z,sp.dir,sp.steps,sp.width,sp.col);
   }
 
   // Build requested dining furniture ourselves instead of trusting model
@@ -368,7 +418,7 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
     };
     const doorX=Math.floor((houseBounds.minX+houseBounds.maxX)/2);
     const inside=(x,y)=>x>=inner.minX&&x<=inner.maxX&&y>=inner.minY&&y<=inner.maxY;
-    const clearCell=(x,y,z)=>inside(x,y)&&!isOrdinary(x,y,z);
+    const clearCell=(x,y,z)=>inside(x,y)&&!isOrdinary(x,y,z)&&!stairCols.has(x+","+y);
     const seatsFor=(tx,ty)=>[
       {x:tx-1,y:ty,rotation:[0,1,0]},
       {x:tx+2,y:ty+1,rotation:[0,0,0]},
@@ -507,7 +557,7 @@ function voxelize(spec,W,D,H,maxCells,requestText=""){
     const k=key(d.x,d.y,d.z);
     if(v.size<maxCells||v.has(k))v.set(k,[d.x,d.y,d.z,d.col,"Door",d.rotation,d.value,d.saveColor]);
   }
-  return{cells:[...v.values()],outside,parts:parts.length,unknownBlocks:[...unknownBlocks],doors:validDoors.length,filteredDecor,houseAdded,houseWindowsAdded,doorRepairs,paneRotationsFixed,panesSkipped,houseFurnitureAdded,houseChairsAdded:houseFurnitureChairs.length};
+  return{cells:[...v.values()],outside,parts:parts.length,unknownBlocks:[...unknownBlocks],doors:validDoors.length,filteredDecor,houseAdded,houseWindowsAdded,doorRepairs,paneRotationsFixed,panesSkipped,houseFurnitureAdded,houseChairsAdded:houseFurnitureChairs.length,stairsAdded,stairsSkipped};
 }
 function hollowOut(cells){
   const set=new Set(cells.map(c=>(c[0]*256+c[1])*64+c[2])),has=(x,y,z)=>set.has((x*256+y)*64+z);
@@ -531,6 +581,7 @@ Format: {"name":"short name","parts":[ ... ]}. Allowed parts:
 {"shape":"line","from":[x,y,z],"to":[x,y,z],"thick":1,"color":"#b0b0b8"} (ordinary Block beam made from cubes, thick 1-3)
 {"shape":"sphere","cx":0,"cy":0,"cz":0,"rx":3,"ry":3,"rz":3,"color":"#cc5555"}
 {"shape":"cylinder","cx":0,"cy":0,"z":0,"r":2,"h":6,"color":"#999999"}
+{"shape":"stairs","x":2,"y":2,"z":1,"dir":"+y","steps":4,"width":1,"color":"#8a6a4a"} (a real rising staircase: dir is the direction of travel +x, -x, +y or -y; x,y,z is the bottom step)
 {"shape":"block","type":"Pane","x":2,"y":0,"z":2,"wallAxis":"x"} (one special Build Logic block; wallAxis is the direction the wall runs along and is required for windows)
 Special block type values: ${Object.keys(BLOCKS).filter(k=>k!=="Block").join(", ")}.
 STRUCTURE RULES: Use ordinary Block cubes for all floors, walls, roofs, frames and foundations. Never use a chair, sign, pane, torch, plate, slab or pole as a substitute for an ordinary structural wall/floor cube. Do not overlap special objects with floors or walls except a Pane intentionally placed in a window opening. Avoid duplicate blocks at the same coordinates.
@@ -539,6 +590,7 @@ FURNITURE RULES: For a house request that mentions a table, chairs, seating or f
 WINDOW RULES: For ordinary house windows, use Pane, not Corner Pane. Put panes only in intentional 1x1 openings in vertical outer walls, normally at z=2 or z=3. They are glass window inserts, not blocks to scatter around or place in floors/roofs. Set wallAxis to "x" when the wall runs along local x and to "y" when it runs along local depth y. For Pane, use the corrected wall-facing mapping: a wall that runs along local x uses rotation [0,1,0], and a wall that runs along local depth y uses rotation [0,0,0]. This mapping is enforced after generation from the actual wall supports, so do not guess. Use Corner Pane only for an actual glass corner. Keep panes vertical and flush with the wall.
 SIGN RULES: Never add a Sign or Sign 1x2 to an ordinary house unless the user specifically asks for a sign or text decoration. Never invent a "Home" sign. A sign is a decoration, not a wall block. Only use its text field when signage was requested.
 OTHER DECORATION: Do not add torches unless the user asks for torches or lighting. Use Plate, Slab, poles and stair blocks only when they serve a clear design purpose; do not substitute them for wall cubes.
+STAIR RULES: Never stack Stair blocks straight up and never use a column of stairs as a stairway. A stairway rises one block per step while moving one block along the floor, so always use the "stairs" part. The generator fills solid support under the steps and clears 2 blocks of headroom above them, so leave room for it and cut a matching opening in any floor above. TWO-FLOOR HOUSE layout: ground floor z=0, ground walls z=1-3, second-floor slab z=4, upper walls z=5-7, roof from z=8 up. For a two-floor house do NOT add a stairs part or Stair blocks: the generator builds the staircase inside the house and cuts the opening in the second floor itself.
 For a special block use {"shape":"block","type":"Chair","x":2,"y":2,"z":1,"rotation":[0,1,0],"color":"#cc5555"}. Rotation is optional. Known useful rotations from supplied saves: Chair [0,1,0] or [0,0,0]; Door [0,1,0] or [0,0,0]; Sign [0,0,0] or [0,1,0]; Sign 1x2 [0,0,0] or [0,1,0]; Slab Chair [0,2,0] or [0,1,0]; Solid Chair [0,1,0] or [0,0,0]; Stair Chair [0,3,0] or [0,2,0]; Stair [0,0,0] or [0,1,0]; Trap Door [0,1,0] or [0,2,0]; Corner Pane [0,0,0] or [0,2,0]; Pane [0,0,0] or [0,1,0]; Plate [0,1,0] or [0,3,1]; Slab [0,1,0] or [0,1,1]; 3 Sides Pole [0,1,0] or [0,0,0]; 4 Sides Pole [0,1,0] or [0,2,0]; 4 Sides Pole 2 [0,2,0]; 5 Sides Pole [0,3,2]; 6 Sides Pole [0,3,2] (do not rotate this pole); Corner Pole [0,2,0] or [0,3,0]; Pole [0,3,0] or [0,3,3]; T Pole [0,3,3] or [0,0,3]. Rotation values are [rx,ry,rz], each 0-3. A rotated block is the same type with a different rotation, not a separate type.
 For signs, optionally add "text":"Hello". Colors are optional hex strings. When omitted on a special block, its native Build Logic color is preserved. Add "air":true to box/line/sphere/cylinder parts to carve out space.
 Design realistic proportions and provide enough space for doors and windows. For a small house, do not return only a plain hollow cube. Make a recognizable home with a distinct front entrance, a roof that is visibly shaped (prefer a peaked/sloped roof using Stair blocks or stepped ordinary blocks rather than one flat solid slab), at least two windows on different exterior walls, and some exterior variation such as trim, a porch, or a chimney when space allows. Keep the inside hollow but do not make the exterior a featureless box. Put exactly one Door in the front wall at height z=1, centered horizontally. The generator repairs the wall around the door, keeps a solid floor underneath, clears only the 1x2 doorway, and aligns the door to the wall. Put at least two Pane blocks in true wall openings on two different exterior walls. Use the corrected wall-facing rotations stated above; the generator rechecks the surrounding wall geometry and overrides bad pane rotations. Do not use signs, chairs, or torches unless requested. Use at most 25 parts. Output minified JSON on a single line: no whitespace, no comments, no extra text, no code fences. Prefer a few large box parts over many small ones, and never list individual ordinary blocks one by one. If the user asks for a change, return the full updated design.`}
@@ -592,7 +644,8 @@ async function generate(){
     $("json").textContent=r.text||("(empty reply) Full response from the AI service:\n"+JSON.stringify(d,null,1).slice(0,3000));
     if(!spec){$("json").parentElement.open=true;
       throw new Error(!r.text?"The model sent an empty reply"+(r.reason?" (finish reason: "+r.reason+")":"")+". The full response is shown under Model output below. Try another model from the list.":r.cut?"The reply was cut off twice. Try a smaller footprint or a simpler description.":"The reply was not a usable design. The raw reply is shown under Model output below.")}
-    const res=voxelize(spec,W,W,H,40000,prompt);
+    const ctxText=[...hist.filter(m=>m.role==="user").map(m=>m.content),prompt].join(" ");
+    const res=voxelize(spec,W,W,H,40000,ctxText);
     if(!res.cells.length)throw new Error("The design came out empty. Try again with more detail.");
     hist.push({role:"user",content:prompt},{role:"assistant",content:JSON.stringify(spec)});if(hist.length>8)hist=hist.slice(-8);
     $("json").textContent=JSON.stringify(spec,null,1);
@@ -616,6 +669,8 @@ function show(res,W,H){
     (res.doorRepairs?'<br>'+res.doorRepairs+' doorway framing/position correction(s) applied.':"")+
     (res.houseFurnitureAdded?'<br>'+res.houseFurnitureAdded+' interior table block(s) placed.':"")+
     (res.houseChairsAdded?'<br>'+res.houseChairsAdded+' chair(s) placed inside the house.':"")+
+    (res.stairsAdded?'<br>'+res.stairsAdded+' stair step(s) built as a rising staircase.':"")+
+    (res.stairsSkipped?'<br><span style="color:var(--bad)">No room for a staircase inside the house. Increase the footprint.</span>':"")+
     (res.paneRotationsFixed?'<br>'+res.paneRotationsFixed+' pane rotation(s) aligned to their wall direction.':"")+
     (res.panesSkipped?'<br><span style="color:var(--bad)">'+res.panesSkipped+' pane(s) skipped because no clear wall direction was found.</span>':"")+
     (res.outside?'<br><span style="color:var(--bad)">'+res.outside+" block(s) fell outside the area and were dropped.</span>":"")+
