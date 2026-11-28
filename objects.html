@@ -541,9 +541,9 @@ SIGN RULES: Never add a Sign or Sign 1x2 to an ordinary house unless the user sp
 OTHER DECORATION: Do not add torches unless the user asks for torches or lighting. Use Plate, Slab, poles and stair blocks only when they serve a clear design purpose; do not substitute them for wall cubes.
 For a special block use {"shape":"block","type":"Chair","x":2,"y":2,"z":1,"rotation":[0,1,0],"color":"#cc5555"}. Rotation is optional. Known useful rotations from supplied saves: Chair [0,1,0] or [0,0,0]; Door [0,1,0] or [0,0,0]; Sign [0,0,0] or [0,1,0]; Sign 1x2 [0,0,0] or [0,1,0]; Slab Chair [0,2,0] or [0,1,0]; Solid Chair [0,1,0] or [0,0,0]; Stair Chair [0,3,0] or [0,2,0]; Stair [0,0,0] or [0,1,0]; Trap Door [0,1,0] or [0,2,0]; Corner Pane [0,0,0] or [0,2,0]; Pane [0,0,0] or [0,1,0]; Plate [0,1,0] or [0,3,1]; Slab [0,1,0] or [0,1,1]; 3 Sides Pole [0,1,0] or [0,0,0]; 4 Sides Pole [0,1,0] or [0,2,0]; 4 Sides Pole 2 [0,2,0]; 5 Sides Pole [0,3,2]; 6 Sides Pole [0,3,2] (do not rotate this pole); Corner Pole [0,2,0] or [0,3,0]; Pole [0,3,0] or [0,3,3]; T Pole [0,3,3] or [0,0,3]. Rotation values are [rx,ry,rz], each 0-3. A rotated block is the same type with a different rotation, not a separate type.
 For signs, optionally add "text":"Hello". Colors are optional hex strings. When omitted on a special block, its native Build Logic color is preserved. Add "air":true to box/line/sphere/cylinder parts to carve out space.
-Design realistic proportions and provide enough space for doors and windows. For a small house, do not return only a plain hollow cube. Make a recognizable home with a distinct front entrance, a roof that is visibly shaped (prefer a peaked/sloped roof using Stair blocks or stepped ordinary blocks rather than one flat solid slab), at least two windows on different exterior walls, and some exterior variation such as trim, a porch, or a chimney when space allows. Keep the inside hollow but do not make the exterior a featureless box. Put exactly one Door in the front wall at height z=1, centered horizontally. The generator repairs the wall around the door, keeps a solid floor underneath, clears only the 1x2 doorway, and aligns the door to the wall. Put at least two Pane blocks in true wall openings on two different exterior walls. Use the corrected wall-facing rotations stated above; the generator rechecks the surrounding wall geometry and overrides bad pane rotations. Do not use signs, chairs, or torches unless requested. Use at most 40 parts and compact JSON (no comments, no extra text, no code fences). If the user asks for a change, return the full updated design.`}
+Design realistic proportions and provide enough space for doors and windows. For a small house, do not return only a plain hollow cube. Make a recognizable home with a distinct front entrance, a roof that is visibly shaped (prefer a peaked/sloped roof using Stair blocks or stepped ordinary blocks rather than one flat solid slab), at least two windows on different exterior walls, and some exterior variation such as trim, a porch, or a chimney when space allows. Keep the inside hollow but do not make the exterior a featureless box. Put exactly one Door in the front wall at height z=1, centered horizontally. The generator repairs the wall around the door, keeps a solid floor underneath, clears only the 1x2 doorway, and aligns the door to the wall. Put at least two Pane blocks in true wall openings on two different exterior walls. Use the corrected wall-facing rotations stated above; the generator rechecks the surrounding wall geometry and overrides bad pane rotations. Do not use signs, chairs, or torches unless requested. Use at most 25 parts. Output minified JSON on a single line: no whitespace, no comments, no extra text, no code fences. Prefer a few large box parts over many small ones, and never list individual ordinary blocks one by one. If the user asks for a change, return the full updated design.`}
 
-const PROV={groq:{label:"Groq API key",ph:"gsk_...",model:"llama-3.3-70b-versatile"},openrouter:{label:"OpenRouter API key",ph:"sk-or-...",model:"openrouter/free"}};
+const PROV={groq:{label:"Groq API key",ph:"gsk_...",model:"llama-3.3-70b-versatile"},openrouter:{label:"OpenRouter API key",ph:"sk-or-...",model:"meta-llama/llama-3.3-70b-instruct:free"}};
 const savedKey=p=>localStorage.getItem("key_"+p)||"";
 function applyProv(){const p=$("prov").value;$("keylabel").textContent=PROV[p].label;$("key").placeholder=PROV[p].ph;$("model").value=PROV[p].model;
   $("key").value=savedKey(p);$("rem").checked=!!$("key").value;$("models").innerHTML=""}
@@ -554,6 +554,25 @@ async function api(url,opts){
   const r=await fetch(url,opts),raw=await r.text();let d;try{d=JSON.parse(raw)}catch{d=null}
   if(!r.ok)throw new Error((d&&d.error&&d.error.message)||("Request failed ("+r.status+"): "+raw.slice(0,200)));
   if(d===null)throw new Error("The server sent something that wasn't JSON: "+raw.slice(0,200));return d}
+
+// Ask the model with a timeout, a token cap and a low temperature so it
+// writes less and rambles less. max_tokens/temperature only take effect if
+// the server forwards them to the AI service.
+async function callModel(messages,ms){
+  const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),ms);
+  try{
+    return await api("/api/generate",{method:"POST",headers:hdr(),signal:ctl.signal,
+      body:JSON.stringify({model:$("model").value.trim(),messages,max_tokens:4096,temperature:0.3})});
+  }catch(e){
+    if(e.name==="AbortError")throw new Error("The model took longer than "+ms/1000+" seconds. Try again or pick a faster model.");
+    throw e;
+  }finally{clearTimeout(t)}
+}
+function replyText(d){
+  const ch=d.choices&&d.choices[0],c=ch&&ch.message&&ch.message.content;
+  return{text:(Array.isArray(c)?c.map(p=>(p&&p.text)||"").join(""):(typeof c==="string"?c:""))||"",
+    cut:!!ch&&ch.finish_reason==="length",reason:ch&&ch.finish_reason};
+}
 async function generate(){
   const key=$("key").value.trim(),prompt=$("prompt").value.trim();
   if(!key)return setStatus("Enter your "+PROV[$("prov").value].label+" first.",1);
@@ -562,19 +581,22 @@ async function generate(){
   if($("rem").checked)localStorage.setItem("key_"+$("prov").value,key);else localStorage.removeItem("key_"+$("prov").value);
   $("go").disabled=true;setStatus("Asking the model...");
   try{
-    const messages=[{role:"system",content:system(W,W,H)},...hist,{role:"user",content:prompt}];
-    const d=await api("/api/generate",{method:"POST",headers:hdr(),body:JSON.stringify({model:$("model").value.trim(),messages})});
-    const ch=d.choices&&d.choices[0],c=ch&&ch.message&&ch.message.content,
-      text=(Array.isArray(c)?c.map(p=>(p&&p.text)||"").join(""):(typeof c==="string"?c:""))||"",cut=ch&&ch.finish_reason==="length";
-    $("json").textContent=text||("(empty reply) Full response from the AI service:\n"+JSON.stringify(d,null,1).slice(0,3000));
-    const spec=parseSpec(text);
+    const base=[{role:"system",content:system(W,W,H)},...hist,{role:"user",content:prompt}];
+    let d=await callModel(base,60000),r=replyText(d),spec=parseSpec(r.text);
+    // Cut off or unusable: retry once, asking for a much smaller design.
+    if(!spec||(r.cut&&spec.parts.length<6)){
+      setStatus("The reply was cut off or empty. Retrying with a simpler design...");
+      const retry=[...base,{role:"user",content:"Your last reply was too long. Return the same idea again as compact JSON with at most 20 parts. Prefer large box parts over many small ones. No whitespace, no extra text."}];
+      d=await callModel(retry,60000);r=replyText(d);spec=parseSpec(r.text);
+    }
+    $("json").textContent=r.text||("(empty reply) Full response from the AI service:\n"+JSON.stringify(d,null,1).slice(0,3000));
     if(!spec){$("json").parentElement.open=true;
-      throw new Error(!text?"The model sent an empty reply"+(ch&&ch.finish_reason?" (finish reason: "+ch.finish_reason+")":"")+". The full response is shown under Model output below. Try another model from the list.":cut?"The reply was cut off before the design finished. Try a smaller footprint or a simpler description.":"The reply was not a usable design. The raw reply is shown under Model output below.")}
+      throw new Error(!r.text?"The model sent an empty reply"+(r.reason?" (finish reason: "+r.reason+")":"")+". The full response is shown under Model output below. Try another model from the list.":r.cut?"The reply was cut off twice. Try a smaller footprint or a simpler description.":"The reply was not a usable design. The raw reply is shown under Model output below.")}
     const res=voxelize(spec,W,W,H,40000,prompt);
     if(!res.cells.length)throw new Error("The design came out empty. Try again with more detail.");
     hist.push({role:"user",content:prompt},{role:"assistant",content:JSON.stringify(spec)});if(hist.length>8)hist=hist.slice(-8);
     $("json").textContent=JSON.stringify(spec,null,1);
-    show(res,W,H);setStatus(cut?"The reply was cut off, so only the complete parts were used. Type a change to refine, or try a smaller footprint.":"Done. Type a change and press Generate to refine, or copy the string.");$("prompt").value="";
+    show(res,W,H);setStatus(r.cut?"The reply was cut off, so only the complete parts were used. Type a change to refine.":"Done. Type a change and press Generate to refine, or copy the string.");$("prompt").value="";
   }catch(e){setStatus(e.message,1)}finally{$("go").disabled=false}
 }
 function show(res,W,H){
