@@ -49,15 +49,17 @@ details{font:13px system-ui,sans-serif;margin-top:12px}pre{white-space:pre-wrap;
 <div class="row"><input id="model" type="text" list="models" value="llama-3.3-70b-versatile"><button class="alt" id="load" type="button" style="flex:0 0 auto">Load list</button></div>
 <datalist id="models"></datalist>
 <div class="row" style="margin-top:8px"><button class="alt" id="test" type="button">Test connection</button></div>
+<label for="mode">Mode</label>
+<select id="mode"><option value="structure">Structure (buildings, objects)</option><option value="circuit">Circuit (levers, LEDs)</option></select>
 <label for="prompt">What should it build?</label>
 <textarea id="prompt" rows="4" placeholder="A small stone castle with two towers and a gate. Or: a steel truss bridge made of beams."></textarea>
 <div class="row"><div><label for="size">Footprint (blocks)</label><input id="size" type="number" min="8" max="128" value="40"></div><div><label for="hmax">Max height</label><input id="hmax" type="number" min="1" max="60" value="15"></div></div>
 <div class="row"><div><label for="ox">Place at world X</label><input id="ox" type="number" min="0" max="255" value="100"></div><div><label for="oy">Place at world Z</label><input id="oy" type="number" min="0" max="255" value="100"></div></div>
 <p class="note">Build Logic coordinates: X and Z are the ground plane; Y is height. The generator converts its design height into world Y automatically.</p>
-<div class="chk"><input id="hollow" type="checkbox" checked><label for="hollow" style="margin:0">Hollow (skip hidden inner blocks)</label></div>
-<div class="chk"><input id="flipPaneFacing" type="checkbox"><label for="flipPaneFacing" style="margin:0">Reverse automatic pane facing (fallback if windows still look sideways)</label></div>
-<label for="stairTurn">Stair facing offset (fallback if stairs point the wrong way)</label>
-<select id="stairTurn"><option value="0">0 (default)</option><option value="1">1 (quarter turn)</option><option value="2">2 (half turn)</option><option value="3">3 (three-quarter turn)</option></select>
+<div class="chk so"><input id="hollow" type="checkbox" checked><label for="hollow" style="margin:0">Hollow (skip hidden inner blocks)</label></div>
+<div class="chk so"><input id="flipPaneFacing" type="checkbox"><label for="flipPaneFacing" style="margin:0">Reverse automatic pane facing (fallback if windows still look sideways)</label></div>
+<label class="so" for="stairTurn">Stair facing offset (fallback if stairs point the wrong way)</label>
+<select class="so" id="stairTurn"><option value="0">0 (default)</option><option value="1">1 (quarter turn)</option><option value="2">2 (half turn)</option><option value="3">3 (three-quarter turn)</option></select>
 <div class="row" style="margin-top:14px"><button id="go" type="button">Generate</button><button class="alt" id="reset" type="button">Start over</button></div>
 <p class="note">After a result, type a change (like "make the towers taller") and press Generate to refine it. Your key is passed through this site's server to the AI service and is not stored on the server. Get a free key at console.groq.com or openrouter.ai.</p>
 <p class="note" id="ver"></p>
@@ -131,6 +133,72 @@ function encodeBuildLogicBlock(type,x,y,z,rgb,rotation,value){
   // should keep the game's native/default color; otherwise encode RGB as BL64.
   const colorPart=Array.isArray(rgb)?encVec3(rgb):"";
   return def.code+encVec3([x,y,z])+encRotation(rot)+colorPart+(value?"/"+encodeValue(value):"");
+}
+
+// ---- Circuit components -------------------------------------------------
+// Each component is saved as: code + position (4 chars) + rotation (1 char) + suffix.
+// suffix is the property text; "states" lists alternative suffixes (a lever is
+// "=1" when off and ">1" when switched on). To add a component, add an entry here
+// and teach circuitize() and circuitSystem() about it.
+const COMPONENTS={
+  "LED":{code:"Y",rotation:[0,0,0],suffix:"=1",preview:[225,80,80]},
+  "Lever":{code:"u",rotation:[0,0,0],suffix:"=1",states:{off:"=1",on:">1"},preview:[165,135,95],previewOn:[245,205,80]}
+};
+// How a powered part is wired to its source. Key = source position minus target
+// position in WORLD axes "X,Y(height),Z(depth)". The value replaces the target's suffix.
+// Only this one pattern is known so far (lever one block further along world Z than the LED).
+const LINKS={"0,0,1":"^24_11"};
+function encodeComponent(c,ox,oy){
+  const def=COMPONENTS[c.type];
+  const suffix=c.link?LINKS[c.link]:((def.states&&def.states[c.state])||def.suffix);
+  // local x,y(depth),z(height) -> world X, Y(height), Z(depth)
+  return def.code+encVec3([ox+c.x,c.z,oy+c.y])+encRotation(def.rotation)+suffix;
+}
+// Turn the model's circuit parts into placed components. No blocks are built.
+function circuitize(spec,W,D,H){
+  const parts=Array.isArray(spec&&spec.parts)?spec.parts.slice(0,200):[];
+  const items=new Map(),key=(x,y,z)=>(x*256+y)*64+z,unknown=new Set(),skipped=[],pending=[];
+  let outside=0,overlap=0,links=0;
+  const inb=(x,y,z)=>x>=0&&y>=0&&z>=0&&x<W&&y<D&&z<H;
+  const free=(x,y,z)=>inb(x,y,z)&&!items.has(key(x,y,z));
+  const put=(type,x,y,z,state)=>items.set(key(x,y,z),{type,x,y,z,state:state||"off",link:null});
+  const lkey=(s,t)=>(s.x-t.x)+","+(s.z-t.z)+","+(s.y-t.y);
+  const [pa,pb,pc]=Object.keys(LINKS)[0].split(",").map(Number); // lever offset used by lever_led (local dx,dy,dz = pa,pc,pb)
+  const tryPlace=(type,x,y,z,state)=>{
+    if(!inb(x,y,z)){outside++;return false}
+    if(!free(x,y,z)){overlap++;return false}
+    put(type,x,y,z,state);return true;
+  };
+  for(const p of parts){
+    if(!p||typeof p!=="object")continue;
+    const kind=String(p.part||p.type||p.shape||"").toLowerCase().replace(/[^a-z]+/g,"_").replace(/^_|_$/g,"");
+    const x=num(p.x),y=num(p.y),z=num(p.z),on=p.on===true||p.state==="on";
+    if(kind==="led"){if([x,y,z].every(n=>n!==null))tryPlace("LED",x,y,z)}
+    else if(kind==="lever"||kind==="switch"){if([x,y,z].every(n=>n!==null))tryPlace("Lever",x,y,z,on?"on":"off")}
+    else if(kind==="lever_led"||kind==="switch_led"||kind==="lever_and_led"){
+      if([x,y,z].some(n=>n===null))continue;
+      const lx=x+pa,ly=y+pc,lz=z+pb;
+      if(!inb(x,y,z)||!inb(lx,ly,lz)){outside++;continue}
+      if(!free(x,y,z)||!free(lx,ly,lz)){overlap++;continue}
+      put("LED",x,y,z);put("Lever",lx,ly,lz,on?"on":"off");
+      pending.push({from:[lx,ly,lz],to:[x,y,z]});
+    }
+    else if(kind==="link"||kind==="wire"&&Array.isArray(p.from)&&Array.isArray(p.to)){
+      if(Array.isArray(p.from)&&Array.isArray(p.to)){const a=p.from.map(num),b=p.to.map(num);
+        if(a.length>=3&&b.length>=3&&![...a,...b].some(n=>n===null))pending.push({from:a,to:b})}
+    }
+    else if(kind)unknown.add(kind);
+  }
+  for(const l of pending){
+    const s=items.get(key(...l.from)),t=items.get(key(...l.to));
+    if(!s||!t||s.type!=="Lever"||t.type!=="LED"){skipped.push("a link did not join a lever to an LED");continue}
+    const k=lkey(s,t);
+    if(!LINKS[k]){skipped.push("link from ("+l.from.join(",")+") to ("+l.to.join(",")+") uses an offset with no known connection code");continue}
+    if(!t.link){t.link=k;links++}
+  }
+  const list=[...items.values()];
+  const cells=list.map(c=>{const d=COMPONENTS[c.type];return[c.x,c.y,c.z,(c.type==="Lever"&&c.state==="on"?d.previewOn:d.preview).slice(),c.type]});
+  return{circuit:true,items:list,cells,parts:parts.length,outside,overlap,links,unknown:[...unknown],skipped,note:typeof (spec&&spec.note)==="string"?spec.note:""};
 }
 
 function hexColor(c){if(typeof c!=="string")return[150,150,155];let h=c.replace("#","").trim();if(h.length===3)h=[...h].map(x=>x+x).join("");
@@ -574,6 +642,20 @@ function parseSpec(text){
   return null;
 }
 const $=id=>document.getElementById(id);
+function circuitSystem(W,D,H){
+  const [pa,pb,pc]=Object.keys(LINKS)[0].split(",").map(Number);
+  const where=Object.keys(LINKS).map(k=>{const [a,b,c]=k.split(",").map(Number);return "the lever is at the LED's x"+(a>=0?"+":"")+a+", y"+(c>=0?"+":"")+c+", z"+(b>=0?"+":"")+b}).join("; or ");
+  return `You design circuits for Build Logic, a voxel building game with wiring components. Reply with ONE JSON object on a single line and nothing else: minified, no comments, no extra text, no code fences.
+The area is ${W} cells wide (x, 0-${W-1}), ${D} deep (y, 0-${D-1}) and ${H} tall (z, 0-${H-1}); z=0 is the ground layer. Use integer coordinates inside the area. One component per cell; never overlap.
+Format: {"name":"short name","note":"optional short message to the user","parts":[ ... ]}
+These are the ONLY components that exist:
+{"part":"led","x":3,"y":2,"z":0} an LED that lights when powered
+{"part":"lever","x":3,"y":6,"z":0,"on":false} a lever (switch); "on":true places it already switched on
+{"part":"link","from":[lx,ly,lz],"to":[ex,ey,ez]} wires a lever (from) to an LED (to). Only some relative positions can be wired: ${where}. Any other link is dropped.
+{"part":"lever_led","x":3,"y":2,"z":0,"on":false} shortcut: an LED at x,y,z plus a lever at x+${pa},y+${pc},z+${pb} already wired to it. Prefer this for a switch that controls a light.
+Do not invent other components (no wires, buttons, gates, torches, blocks, signs). If the request needs something that is not available, build the closest circuit from the available parts and say what was left out in "note". Lay units out neatly on the ground plane (z=0) in rows or grids with at least one empty cell between units, using the area sensibly. Use at most 40 parts.
+EXAMPLE, three switches that each control an LED, the middle one switched on: {"name":"Three switches","parts":[{"part":"lever_led","x":10,"y":10,"z":0,"on":false},{"part":"lever_led","x":12,"y":10,"z":0,"on":true},{"part":"lever_led","x":14,"y":10,"z":0,"on":false}]}
+If the user asks for a change, return the full updated design.`}
 const HOUSE_RE=/\b(house|home|cottage|cabin|bungalow)\b/i;
 function system(W,D,H,house){
 const special=Object.keys(BLOCKS).filter(k=>k!=="Block").join(", ");
@@ -640,12 +722,13 @@ async function generate(){
   if($("rem").checked)localStorage.setItem("key_"+$("prov").value,key);else localStorage.removeItem("key_"+$("prov").value);
   $("go").disabled=true;setStatus("Asking the model...");
   try{
-    const base=[{role:"system",content:system(W,W,H,HOUSE_RE.test(prompt))},...hist,{role:"user",content:prompt}];
+    const circuit=$("mode").value==="circuit";
+    const base=[{role:"system",content:circuit?circuitSystem(W,W,H):system(W,W,H,HOUSE_RE.test(prompt))},...hist,{role:"user",content:prompt}];
     let d=await callModel(base,60000),r=replyText(d),spec=parseSpec(r.text);
     // Cut off or unusable: retry once, asking for a much smaller design.
     if(!spec||(r.cut&&spec.parts.length<6)){
       setStatus("The reply was cut off or empty. Retrying with a simpler design...");
-      const retry=[...base,{role:"user",content:"Your last reply was too long. Return the same idea again as compact JSON with at most 20 parts. Prefer large box parts over many small ones. No whitespace, no extra text."}];
+      const retry=[...base,{role:"user",content:circuit?"Your last reply was unusable. Return the same circuit again as compact JSON with at most 20 parts. No whitespace, no extra text.":"Your last reply was too long. Return the same idea again as compact JSON with at most 20 parts. Prefer large box parts over many small ones. No whitespace, no extra text."}];
       d=await callModel(retry,60000);r=replyText(d);spec=parseSpec(r.text);
     }
     $("json").textContent=r.text||("(empty reply) Full response from the AI service:\n"+JSON.stringify(d,null,1).slice(0,3000));
@@ -655,14 +738,30 @@ async function generate(){
     // counts as one when the model named the design a house; a new subject does not.
     const nameHouse=HOUSE_RE.test(String(spec.name||""));
     const ctxText=prompt+" "+(spec.name||"")+(nameHouse?" "+hist.filter(m=>m.role==="user").map(m=>m.content).join(" "):"");
-    const res=voxelize(spec,W,W,H,40000,ctxText);
+    const res=circuit?circuitize(spec,W,W,H):voxelize(spec,W,W,H,40000,ctxText);
     if(!res.cells.length)throw new Error("The design came out empty. Try again with more detail.");
     hist.push({role:"user",content:prompt},{role:"assistant",content:JSON.stringify(spec)});if(hist.length>8)hist=hist.slice(-8);
     $("json").textContent=JSON.stringify(spec,null,1);
     show(res,W,H);setStatus(r.cut?"The reply was cut off, so only the complete parts were used. Type a change to refine.":"Done. Type a change and press Generate to refine, or copy the string.");$("prompt").value="";
   }catch(e){setStatus(e.message,1)}finally{$("go").disabled=false}
 }
+function showCircuit(res,W,H){
+  let ox=Math.max(0,+$("ox").value|0),oy=Math.max(0,+$("oy").value|0);
+  if(ox+W>256){ox=256-W;$("ox").value=ox}if(oy+W>256){oy=256-W;$("oy").value=oy}
+  // Levers first, then the parts they power, matching the saved sample order.
+  const list=res.items.slice().sort((a,b)=>(a.type==="Lever"?0:1)-(b.type==="Lever"?0:1));
+  OUT=list.map(c=>encodeComponent(c,ox,oy)).join(";");$("out").value=OUT;
+  const n=t=>list.filter(c=>c.type===t).length,bad=t=>'<br><span style="color:var(--bad)">'+t+'</span>';
+  $("stats").innerHTML=list.length+" components ("+n("LED")+" LED, "+n("Lever")+" lever), "+res.links+" wired link(s), "+OUT.length.toLocaleString()+" characters"+
+    (res.note?'<br>Note: '+res.note.replace(/[<>&]/g,ch=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[ch])):"")+
+    (res.unknown.length?bad("Unavailable component(s) skipped: "+res.unknown.join(", ")):"")+
+    res.skipped.map(bad).join("")+
+    (res.overlap?bad(res.overlap+" component(s) skipped because the cell was already used."):"")+
+    (res.outside?bad(res.outside+" component(s) fell outside the area and were dropped."):"");
+  iso(res.cells,W,H);
+}
 function show(res,W,H){
+  if(res.circuit)return showCircuit(res,W,H);
   let cells=$("hollow").checked?hollowOut(res.cells):res.cells;
   let ox=Math.max(0,+$("ox").value|0),oy=Math.max(0,+$("oy").value|0);
   if(ox+W>256){ox=256-W;$("ox").value=ox}if(oy+W>256){oy=256-W;$("oy").value=oy}
@@ -720,6 +819,11 @@ $("test").onclick=async()=>{
   catch(e){setStatus(e.message,1)}};
 const PAGE_VERSION="r12";
 fetch("/api/version").then(r=>r.json()).then(v=>{$("ver").textContent="Page "+PAGE_VERSION+", server "+v.version+(v.version===PAGE_VERSION?"":" (mismatch: redeploy or hard refresh)")}).catch(()=>{$("ver").textContent="Page "+PAGE_VERSION+", server version unknown"});
+function applyMode(){const c=$("mode").value==="circuit";
+  document.querySelectorAll(".so").forEach(e=>{e.style.display=c?"none":""});
+  $("prompt").placeholder=c?"Three switches that each turn on their own LED. Or: a row of 6 LEDs with a lever for each.":"A small stone castle with two towers and a gate. Or: a steel truss bridge made of beams."}
+$("mode").onchange=()=>{hist=[];applyMode();setStatus("Mode changed. Previous design cleared.")};
+applyMode();
 $("prov").onchange=applyProv;applyProv();
 </script>
 </body>
