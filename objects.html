@@ -137,20 +137,31 @@ function encodeBuildLogicBlock(type,x,y,z,rgb,rotation,value){
 
 // ---- Circuit components -------------------------------------------------
 // Each component is saved as: code + position (4 chars) + rotation (1 char) + suffix.
-// suffix is the property text; "states" lists alternative suffixes (a lever is
-// "=1" when off and ">1" when switched on). To add a component, add an entry here
-// and teach circuitize() and circuitSystem() about it.
+// Every component gets a unique id (1, 2, 3 ... levers first). Ids are written in
+// base 36 (0-9 then a, b, c ...). Codes seen in saves from the game:
+//   Lever, off:          "=" + own id             e.g. u...A=1
+//   Lever, switched on:  ">" + own id             e.g. u...A>1
+//   LED with no lever:   "=" + own id             e.g. Y...A=1
+//   LED wired to lever:  "^2" + LED id + "_1" + lever id   e.g. Y...A^24_11
+// So "2" marks an LED reference and "1" a lever reference, each followed by that
+// part's id. Ids only need to be unique, and distance does not appear in the code.
+// One lever can power many LEDs; an LED has only one lever. Ids up to 22 ("m") are verified
+// in saves from the game, for levers and LEDs alike; ids from 23 up to 35 ("z") are unverified.
+// To add a component, add an entry here and teach circuitize()/circuitSystem() about it.
 const COMPONENTS={
-  "LED":{code:"Y",rotation:[0,0,0],suffix:"=1",preview:[225,80,80]},
-  "Lever":{code:"u",rotation:[0,0,0],suffix:"=1",states:{off:"=1",on:">1"},preview:[165,135,95],previewOn:[245,205,80]}
+  "LED":{code:"Y",rotation:[0,0,0],preview:[225,80,80]},
+  "Lever":{code:"u",rotation:[0,0,0],preview:[165,135,95],previewOn:[245,205,80]}
 };
-// How a powered part is wired to its source. Key = source position minus target
-// position in WORLD axes "X,Y(height),Z(depth)". The value replaces the target's suffix.
-// Only this one pattern is known so far (lever one block further along world Z than the LED).
-const LINKS={"0,0,1":"^24_11"};
+const PAIR_OFFSET=[0,1,0]; // lever_led shortcut: lever sits at the LED + (dx,dy,dz) in local axes
+const MAX_COMPONENTS=35;   // ids are one base-36 character (0-9, a-z)
+const LINK_RANGE=6;        // links longer than this (in blocks) are untested in the game
 function encodeComponent(c,ox,oy){
   const def=COMPONENTS[c.type];
-  const suffix=c.link?LINKS[c.link]:((def.states&&def.states[c.state])||def.suffix);
+  let suffix;
+  const id=n=>n.toString(36);
+  if(c.type==="Lever")suffix=(c.state==="on"?">":"=")+id(c.id);
+  else if(c.src)suffix="^2"+id(c.id)+"_1"+id(c.src.id);
+  else suffix="="+id(c.id);
   // local x,y(depth),z(height) -> world X, Y(height), Z(depth)
   return def.code+encVec3([ox+c.x,c.z,oy+c.y])+encRotation(def.rotation)+suffix;
 }
@@ -158,12 +169,10 @@ function encodeComponent(c,ox,oy){
 function circuitize(spec,W,D,H){
   const parts=Array.isArray(spec&&spec.parts)?spec.parts.slice(0,200):[];
   const items=new Map(),key=(x,y,z)=>(x*256+y)*64+z,unknown=new Set(),skipped=[],pending=[];
-  let outside=0,overlap=0,links=0;
+  let outside=0,overlap=0,links=0,far=0;
   const inb=(x,y,z)=>x>=0&&y>=0&&z>=0&&x<W&&y<D&&z<H;
   const free=(x,y,z)=>inb(x,y,z)&&!items.has(key(x,y,z));
-  const put=(type,x,y,z,state)=>items.set(key(x,y,z),{type,x,y,z,state:state||"off",link:null});
-  const lkey=(s,t)=>(s.x-t.x)+","+(s.z-t.z)+","+(s.y-t.y);
-  const [pa,pb,pc]=Object.keys(LINKS)[0].split(",").map(Number); // lever offset used by lever_led (local dx,dy,dz = pa,pc,pb)
+  const put=(type,x,y,z,state)=>items.set(key(x,y,z),{type,x,y,z,state:state||"off",src:null});
   const tryPlace=(type,x,y,z,state)=>{
     if(!inb(x,y,z)){outside++;return false}
     if(!free(x,y,z)){overlap++;return false}
@@ -177,7 +186,7 @@ function circuitize(spec,W,D,H){
     else if(kind==="lever"||kind==="switch"){if([x,y,z].every(n=>n!==null))tryPlace("Lever",x,y,z,on?"on":"off")}
     else if(kind==="lever_led"||kind==="switch_led"||kind==="lever_and_led"){
       if([x,y,z].some(n=>n===null))continue;
-      const lx=x+pa,ly=y+pc,lz=z+pb;
+      const lx=x+PAIR_OFFSET[0],ly=y+PAIR_OFFSET[1],lz=z+PAIR_OFFSET[2];
       if(!inb(x,y,z)||!inb(lx,ly,lz)){outside++;continue}
       if(!free(x,y,z)||!free(lx,ly,lz)){overlap++;continue}
       put("LED",x,y,z);put("Lever",lx,ly,lz,on?"on":"off");
@@ -192,13 +201,14 @@ function circuitize(spec,W,D,H){
   for(const l of pending){
     const s=items.get(key(...l.from)),t=items.get(key(...l.to));
     if(!s||!t||s.type!=="Lever"||t.type!=="LED"){skipped.push("a link did not join a lever to an LED");continue}
-    const k=lkey(s,t);
-    if(!LINKS[k]){skipped.push("link from ("+l.from.join(",")+") to ("+l.to.join(",")+") uses an offset with no known connection code");continue}
-    if(!t.link){t.link=k;links++}
+    // An LED accepts only one lever; a lever can power many LEDs.
+    if(t.src){skipped.push("the LED at ("+l.to.join(",")+") already has a lever; an LED can only be wired to one lever");continue}
+    t.src=s;links++;
+    if(Math.max(Math.abs(s.x-t.x),Math.abs(s.y-t.y),Math.abs(s.z-t.z))>LINK_RANGE)far++;
   }
   const list=[...items.values()];
   const cells=list.map(c=>{const d=COMPONENTS[c.type];return[c.x,c.y,c.z,(c.type==="Lever"&&c.state==="on"?d.previewOn:d.preview).slice(),c.type]});
-  return{circuit:true,items:list,cells,parts:parts.length,outside,overlap,links,unknown:[...unknown],skipped,note:typeof (spec&&spec.note)==="string"?spec.note:""};
+  return{circuit:true,items:list,cells,parts:parts.length,outside,overlap,links,far,unknown:[...unknown],skipped,note:typeof (spec&&spec.note)==="string"?spec.note:""};
 }
 
 function hexColor(c){if(typeof c!=="string")return[150,150,155];let h=c.replace("#","").trim();if(h.length===3)h=[...h].map(x=>x+x).join("");
@@ -643,18 +653,19 @@ function parseSpec(text){
 }
 const $=id=>document.getElementById(id);
 function circuitSystem(W,D,H){
-  const [pa,pb,pc]=Object.keys(LINKS)[0].split(",").map(Number);
-  const where=Object.keys(LINKS).map(k=>{const [a,b,c]=k.split(",").map(Number);return "the lever is at the LED's x"+(a>=0?"+":"")+a+", y"+(c>=0?"+":"")+c+", z"+(b>=0?"+":"")+b}).join("; or ");
+  const [px,py,pz]=PAIR_OFFSET;
   return `You design circuits for Build Logic, a voxel building game with wiring components. Reply with ONE JSON object on a single line and nothing else: minified, no comments, no extra text, no code fences.
 The area is ${W} cells wide (x, 0-${W-1}), ${D} deep (y, 0-${D-1}) and ${H} tall (z, 0-${H-1}); z=0 is the ground layer. Use integer coordinates inside the area. One component per cell; never overlap.
 Format: {"name":"short name","note":"optional short message to the user","parts":[ ... ]}
 These are the ONLY components that exist:
 {"part":"led","x":3,"y":2,"z":0} an LED that lights when powered
 {"part":"lever","x":3,"y":6,"z":0,"on":false} a lever (switch); "on":true places it already switched on
-{"part":"link","from":[lx,ly,lz],"to":[ex,ey,ez]} wires a lever (from) to an LED (to). Only some relative positions can be wired: ${where}. Any other link is dropped.
-{"part":"lever_led","x":3,"y":2,"z":0,"on":false} shortcut: an LED at x,y,z plus a lever at x+${pa},y+${pc},z+${pb} already wired to it. Prefer this for a switch that controls a light.
-Do not invent other components (no wires, buttons, gates, torches, blocks, signs). If the request needs something that is not available, build the closest circuit from the available parts and say what was left out in "note". Lay units out neatly on the ground plane (z=0) in rows or grids with at least one empty cell between units, using the area sensibly. Use at most 40 parts.
-EXAMPLE, three switches that each control an LED, the middle one switched on: {"name":"Three switches","parts":[{"part":"lever_led","x":10,"y":10,"z":0,"on":false},{"part":"lever_led","x":12,"y":10,"z":0,"on":true},{"part":"lever_led","x":14,"y":10,"z":0,"on":false}]}
+{"part":"link","from":[lx,ly,lz],"to":[ex,ey,ez]} wires a lever (from) to an LED (to). One lever can be linked to many LEDs, but each LED can be linked to only ONE lever. Keep every LED within ${LINK_RANGE} cells of its lever.
+{"part":"lever_led","x":3,"y":2,"z":0,"on":false} shortcut: an LED at x,y,z plus its own lever at x+${px},y+${py},z+${pz} already wired to it. Use it for a switch that controls one light.
+To power several LEDs from one lever, place the lever and the LEDs with led/lever parts, then add one link per LED.
+Do not invent other components (no wires, buttons, gates, torches, blocks, signs). If the request needs something that is not available, build the closest circuit from the available parts and say what was left out in "note". Lay units out neatly on the ground plane (z=0) in rows or grids with at least one empty cell between units, using the area sensibly. Keep the total number of components (a lever_led counts as 2) at 30 or fewer.
+EXAMPLES. Three independent switches with LEDs, the middle one on: {"name":"Three switches","parts":[{"part":"lever_led","x":10,"y":10,"z":0,"on":false},{"part":"lever_led","x":12,"y":10,"z":0,"on":true},{"part":"lever_led","x":14,"y":10,"z":0,"on":false}]}
+One lever for three LEDs: {"name":"One lever, three LEDs","parts":[{"part":"lever","x":11,"y":12,"z":0},{"part":"led","x":10,"y":10,"z":0},{"part":"led","x":11,"y":10,"z":0},{"part":"led","x":12,"y":10,"z":0},{"part":"link","from":[11,12,0],"to":[10,10,0]},{"part":"link","from":[11,12,0],"to":[11,10,0]},{"part":"link","from":[11,12,0],"to":[12,10,0]}]}
 If the user asks for a change, return the full updated design.`}
 const HOUSE_RE=/\b(house|home|cottage|cabin|bungalow)\b/i;
 function system(W,D,H,house){
@@ -750,12 +761,18 @@ function showCircuit(res,W,H){
   if(ox+W>256){ox=256-W;$("ox").value=ox}if(oy+W>256){oy=256-W;$("oy").value=oy}
   // Levers first, then the parts they power, matching the saved sample order.
   const list=res.items.slice().sort((a,b)=>(a.type==="Lever"?0:1)-(b.type==="Lever"?0:1));
+  const dropped=Math.max(0,list.length-MAX_COMPONENTS);
+  if(dropped)list.length=MAX_COMPONENTS;
+  list.forEach((c,i)=>{c.id=i+1});
   OUT=list.map(c=>encodeComponent(c,ox,oy)).join(";");$("out").value=OUT;
   const n=t=>list.filter(c=>c.type===t).length,bad=t=>'<br><span style="color:var(--bad)">'+t+'</span>';
   $("stats").innerHTML=list.length+" components ("+n("LED")+" LED, "+n("Lever")+" lever), "+res.links+" wired link(s), "+OUT.length.toLocaleString()+" characters"+
     (res.note?'<br>Note: '+res.note.replace(/[<>&]/g,ch=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[ch])):"")+
     (res.unknown.length?bad("Unavailable component(s) skipped: "+res.unknown.join(", ")):"")+
     res.skipped.map(bad).join("")+
+    (dropped?bad(dropped+" component(s) dropped: a circuit can hold at most "+MAX_COMPONENTS+"."):"")+
+    (res.links&&list.length>22?bad("Component ids above 22 are unverified in the game. If some wired LEDs stay dark, split the circuit into smaller pieces."):"")+
+    (res.far?bad(res.far+" link(s) are longer than "+LINK_RANGE+" blocks; long links are untested in the game."):"")+
     (res.overlap?bad(res.overlap+" component(s) skipped because the cell was already used."):"")+
     (res.outside?bad(res.outside+" component(s) fell outside the area and were dropped."):"");
   iso(res.cells,W,H);
