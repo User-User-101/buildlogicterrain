@@ -139,29 +139,53 @@ function encodeBuildLogicBlock(type,x,y,z,rgb,rotation,value){
 // Each component is saved as: code + position (4 chars) + rotation (1 char) + suffix.
 // Every component gets a unique id (1, 2, 3 ... levers first). Ids are written in
 // base 36 (0-9 then a, b, c ...). Codes seen in saves from the game:
-//   Lever, off:          "=" + own id             e.g. u...A=1
-//   Lever, switched on:  ">" + own id             e.g. u...A>1
-//   LED with no lever:   "=" + own id             e.g. Y...A=1
-//   LED wired to lever:  "^2" + LED id + "_1" + lever id   e.g. Y...A^24_11
-// So "2" marks an LED reference and "1" a lever reference, each followed by that
-// part's id. Ids only need to be unique, and distance does not appear in the code.
-// One lever can power many LEDs; an LED has only one lever. Ids up to 22 ("m") are verified
-// in saves from the game, for levers and LEDs alike; ids from 23 up to 35 ("z") are unverified.
+//   Lever, off:          "=" + own id             e.g. u...A=9
+//   Lever, switched on:  ">" + own id             e.g. u...A>9
+//   Anything unwired:    "=" + own id             e.g. Y...A=9, r...A=a
+//   Anything wired:      "^" + <own port><own id> + "_" + <source port><source id>
+// Each end of a wire names a PORT (one digit) and the part's id. Ports seen so far:
+//   Lever output = 1           LED input = 2
+//   WiFi inputs  = 1, 5, 6     (channel 1, 2, 3)
+//   WiFi outputs = 2, 3, 4     (channel 1, 2, 3; channel k output carries channel k input)
+// e.g. lever 9 -> WiFi a channel 2:  r...A^5a_19     WiFi a channel 2 -> LED b:  Y...A^2b_3a
+// Ids only need to be unique and distance does not appear in the code.
+// Ids up to 22 ("m") are verified in saves from the game; 23 to 35 ("z") are unverified.
+// A WiFi with several inputs wired writes the first as above and each further one as
+// "." + own port + source port + source id, e.g. r...A^6a_19.511 (lever 9 -> channel 3, lever 1 -> channel 2).
+// 4-bit WiFi: inputs are ports 5, 6, 7, 8 and outputs are ports 1, 2, 3, 4 (channel k = input 4+k, output k).
+// Confirmed in the game: input 7 -> output 3 and input 8 -> output 4. Channels 1 and 2 (inputs 5 and 6,
+// outputs 1 and 2) use the same pairing but which LED lights was not stated for those saves.
+// Not sampled yet: WiFi to WiFi.
 // To add a component, add an entry here and teach circuitize()/circuitSystem() about it.
 const COMPONENTS={
   "LED":{code:"Y",rotation:[0,0,0],preview:[225,80,80]},
-  "Lever":{code:"u",rotation:[0,0,0],preview:[165,135,95],previewOn:[245,205,80]}
+  "Lever":{code:"u",rotation:[0,0,0],preview:[165,135,95],previewOn:[245,205,80]},
+  // WiFi: an invisible-wire block. Only placement is known (saved as "=" + id, like a loose LED);
+  // how wires join to its inputs/outputs has not been sampled yet, so it cannot be linked.
+  "WiFi":{code:"r",rotation:[0,0,0],preview:[90,165,225]},
+  "WiFi 4 Bit":{code:"#,",rotation:[0,0,0],preview:[55,115,200]}
 };
 const PAIR_OFFSET=[0,1,0]; // lever_led shortcut: lever sits at the LED + (dx,dy,dz) in local axes
 const MAX_COMPONENTS=35;   // ids are one base-36 character (0-9, a-z)
 const LINK_RANGE=6;        // links longer than this (in blocks) are untested in the game
+const LEVER_OUT=1,LED_IN=2;
+// Ports per WiFi channel (index 0 = channel 1). null = not known yet.
+const WIFI_PORTS={"WiFi":{in:[1,5,6],out:[2,3,4]},"WiFi 4 Bit":{in:[5,6,7,8],out:[1,2,3,4]}};
+const wifiIn=(type,ch)=>WIFI_PORTS[type].in[ch-1],wifiOut=(type,ch)=>WIFI_PORTS[type].out[ch-1];
+const isWifi=c=>c&&/WiFi/.test(c.type);
 function encodeComponent(c,ox,oy){
-  const def=COMPONENTS[c.type];
+  const def=COMPONENTS[c.type],id=n=>n.toString(36);
   let suffix;
-  const id=n=>n.toString(36);
   if(c.type==="Lever")suffix=(c.state==="on"?">":"=")+id(c.id);
-  else if(c.src)suffix="^2"+id(c.id)+"_1"+id(c.src.id);
-  else suffix="="+id(c.id);
+  else if(isWifi(c)&&c.ins&&c.ins.length){
+    // Inputs in the order they were linked; the first one carries the block's id.
+    suffix=c.ins.map((e,i)=>{const own=wifiIn(c.type,e.ch);
+      return i===0?"^"+own+id(c.id)+"_"+LEVER_OUT+id(e.src.id):"."+own+LEVER_OUT+id(e.src.id)}).join("");
+  }
+  else if(c.src){
+    const from=isWifi(c.src)?wifiOut(c.src.type,c.ch||1):LEVER_OUT;
+    suffix="^"+LED_IN+id(c.id)+"_"+from+id(c.src.id);
+  }else suffix="="+id(c.id);
   // local x,y(depth),z(height) -> world X, Y(height), Z(depth)
   return def.code+encVec3([ox+c.x,c.z,oy+c.y])+encRotation(def.rotation)+suffix;
 }
@@ -172,7 +196,7 @@ function circuitize(spec,W,D,H){
   let outside=0,overlap=0,links=0,far=0;
   const inb=(x,y,z)=>x>=0&&y>=0&&z>=0&&x<W&&y<D&&z<H;
   const free=(x,y,z)=>inb(x,y,z)&&!items.has(key(x,y,z));
-  const put=(type,x,y,z,state)=>items.set(key(x,y,z),{type,x,y,z,state:state||"off",src:null});
+  const put=(type,x,y,z,state)=>items.set(key(x,y,z),{type,x,y,z,state:state||"off",src:null,ch:1});
   const tryPlace=(type,x,y,z,state)=>{
     if(!inb(x,y,z)){outside++;return false}
     if(!free(x,y,z)){overlap++;return false}
@@ -180,10 +204,13 @@ function circuitize(spec,W,D,H){
   };
   for(const p of parts){
     if(!p||typeof p!=="object")continue;
-    const kind=String(p.part||p.type||p.shape||"").toLowerCase().replace(/[^a-z]+/g,"_").replace(/^_|_$/g,"");
+    const kind=String(p.part||p.type||p.shape||"").toLowerCase().replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"");
+    const flat=kind.replace(/_/g,"");
     const x=num(p.x),y=num(p.y),z=num(p.z),on=p.on===true||p.state==="on";
     if(kind==="led"){if([x,y,z].every(n=>n!==null))tryPlace("LED",x,y,z)}
     else if(kind==="lever"||kind==="switch"){if([x,y,z].every(n=>n!==null))tryPlace("Lever",x,y,z,on?"on":"off")}
+    else if(flat==="wifi"){if([x,y,z].every(n=>n!==null))tryPlace("WiFi",x,y,z)}
+    else if(/^(wifi4bit|wifi4|4bitwifi|wifi4b)$/.test(flat)){if([x,y,z].every(n=>n!==null))tryPlace("WiFi 4 Bit",x,y,z)}
     else if(kind==="lever_led"||kind==="switch_led"||kind==="lever_and_led"){
       if([x,y,z].some(n=>n===null))continue;
       const lx=x+PAIR_OFFSET[0],ly=y+PAIR_OFFSET[1],lz=z+PAIR_OFFSET[2];
@@ -194,18 +221,32 @@ function circuitize(spec,W,D,H){
     }
     else if(kind==="link"||kind==="wire"&&Array.isArray(p.from)&&Array.isArray(p.to)){
       if(Array.isArray(p.from)&&Array.isArray(p.to)){const a=p.from.map(num),b=p.to.map(num);
-        if(a.length>=3&&b.length>=3&&![...a,...b].some(n=>n===null))pending.push({from:a,to:b})}
+        if(a.length>=3&&b.length>=3&&![...a,...b].some(n=>n===null))pending.push({from:a,to:b,channel:num(p.channel)||1})}
     }
     else if(kind)unknown.add(kind);
   }
   for(const l of pending){
-    const s=items.get(key(...l.from)),t=items.get(key(...l.to));
-    if(!s||!t||s.type!=="Lever"||t.type!=="LED"){skipped.push("a link did not join a lever to an LED");continue}
-    // An LED accepts only one lever; a lever can power many LEDs.
-    if(t.src){skipped.push("the LED at ("+l.to.join(",")+") already has a lever; an LED can only be wired to one lever");continue}
-    t.src=s;links++;
+    const s=items.get(key(...l.from)),t=items.get(key(...l.to)),ch=l.channel;
+    if(!s||!t){skipped.push("a link pointed at an empty cell");continue}
+    const ok=(s.type==="Lever"&&(t.type==="LED"||isWifi(t)))||(isWifi(s)&&t.type==="LED");
+    if(!ok){skipped.push("a link from a "+s.type+" to a "+t.type+" is not supported");continue}
+    const w=isWifi(s)?s:isWifi(t)?t:null;
+    if(w&&wifiIn(w.type,ch)==null){skipped.push(w.type==="WiFi 4 Bit"?"4-bit WiFi has channels 1 to 4; a link used channel "+ch:"WiFi has channels 1 to 3; a link used channel "+ch);continue}
+    // An LED, or one WiFi channel, accepts only one lever; a lever or a WiFi output can feed many.
+    if(isWifi(t)){
+      t.ins=t.ins||[];
+      if(t.ins.some(i=>i.ch===ch)){skipped.push("WiFi channel "+ch+" at ("+l.to.join(",")+") already has a lever; only one per channel");continue}
+      t.ins.push({ch,src:s});
+    }else{
+      if(t.src){skipped.push("the LED at ("+l.to.join(",")+") already has an input; only one is supported");continue}
+      t.src=s;t.ch=isWifi(s)?ch:1;
+    }
+    links++;
     if(Math.max(Math.abs(s.x-t.x),Math.abs(s.y-t.y),Math.abs(s.z-t.z))>LINK_RANGE)far++;
   }
+  // An LED reading a WiFi channel only lights if a lever feeds the same channel.
+  for(const t of items.values())if(t.type==="LED"&&t.src&&isWifi(t.src)&&!(t.src.ins&&t.src.ins.some(i=>i.ch===t.ch)))
+    skipped.push("the LED at ("+t.x+","+t.y+","+t.z+") reads WiFi channel "+t.ch+" but no lever feeds that channel");
   const list=[...items.values()];
   const cells=list.map(c=>{const d=COMPONENTS[c.type];return[c.x,c.y,c.z,(c.type==="Lever"&&c.state==="on"?d.previewOn:d.preview).slice(),c.type]});
   return{circuit:true,items:list,cells,parts:parts.length,outside,overlap,links,far,unknown:[...unknown],skipped,note:typeof (spec&&spec.note)==="string"?spec.note:""};
@@ -662,9 +703,12 @@ These are the ONLY components that exist:
 {"part":"lever","x":3,"y":6,"z":0,"on":false} a lever (switch); "on":true places it already switched on
 {"part":"link","from":[lx,ly,lz],"to":[ex,ey,ez]} wires a lever (from) to an LED (to). One lever can be linked to many LEDs, but each LED can be linked to only ONE lever. Keep every LED within ${LINK_RANGE} cells of its lever.
 {"part":"lever_led","x":3,"y":2,"z":0,"on":false} shortcut: an LED at x,y,z plus its own lever at x+${px},y+${py},z+${pz} already wired to it. Use it for a switch that controls one light.
+{"part":"wifi","x":5,"y":5,"z":0} a WiFi block: an invisible wire hub with 3 channels. A lever linked into channel k comes out of channel k, and any LED linked from channel k follows that lever. Feed it with {"part":"link","from":[lever],"to":[wifi],"channel":2} and read it with {"part":"link","from":[wifi],"to":[led],"channel":2} (channel is 1, 2 or 3; default 1). Each channel takes ONE lever, so one WiFi block can carry up to 3 separate signals from 3 levers, and any number of LEDs may read any channel. Use WiFi only when the user asks for WiFi or wireless or hidden wires, and place the WiFi block between the lever and the LEDs. WiFi to WiFi links cannot be wired yet.
+{"part":"wifi_4bit","x":7,"y":5,"z":0} a 4-bit WiFi block, used exactly like the WiFi block above but with 4 channels (channel is 1, 2, 3 or 4), one lever per channel. Use it only when the user asks for a 4-bit WiFi.
 To power several LEDs from one lever, place the lever and the LEDs with led/lever parts, then add one link per LED.
 Do not invent other components (no wires, buttons, gates, torches, blocks, signs). If the request needs something that is not available, build the closest circuit from the available parts and say what was left out in "note". Lay units out neatly on the ground plane (z=0) in rows or grids with at least one empty cell between units, using the area sensibly. Keep the total number of components (a lever_led counts as 2) at 30 or fewer.
-EXAMPLES. Three independent switches with LEDs, the middle one on: {"name":"Three switches","parts":[{"part":"lever_led","x":10,"y":10,"z":0,"on":false},{"part":"lever_led","x":12,"y":10,"z":0,"on":true},{"part":"lever_led","x":14,"y":10,"z":0,"on":false}]}
+EXAMPLES. One lever through WiFi to two LEDs: {"name":"WiFi lever","parts":[{"part":"lever","x":10,"y":12,"z":0},{"part":"wifi","x":10,"y":11,"z":0},{"part":"led","x":9,"y":9,"z":0},{"part":"led","x":11,"y":9,"z":0},{"part":"link","from":[10,12,0],"to":[10,11,0],"channel":1},{"part":"link","from":[10,11,0],"to":[9,9,0],"channel":1},{"part":"link","from":[10,11,0],"to":[11,9,0],"channel":1}]}
+Three independent switches with LEDs, the middle one on: {"name":"Three switches","parts":[{"part":"lever_led","x":10,"y":10,"z":0,"on":false},{"part":"lever_led","x":12,"y":10,"z":0,"on":true},{"part":"lever_led","x":14,"y":10,"z":0,"on":false}]}
 One lever for three LEDs: {"name":"One lever, three LEDs","parts":[{"part":"lever","x":11,"y":12,"z":0},{"part":"led","x":10,"y":10,"z":0},{"part":"led","x":11,"y":10,"z":0},{"part":"led","x":12,"y":10,"z":0},{"part":"link","from":[11,12,0],"to":[10,10,0]},{"part":"link","from":[11,12,0],"to":[11,10,0]},{"part":"link","from":[11,12,0],"to":[12,10,0]}]}
 If the user asks for a change, return the full updated design.`}
 const HOUSE_RE=/\b(house|home|cottage|cabin|bungalow)\b/i;
@@ -766,7 +810,7 @@ function showCircuit(res,W,H){
   list.forEach((c,i)=>{c.id=i+1});
   OUT=list.map(c=>encodeComponent(c,ox,oy)).join(";");$("out").value=OUT;
   const n=t=>list.filter(c=>c.type===t).length,bad=t=>'<br><span style="color:var(--bad)">'+t+'</span>';
-  $("stats").innerHTML=list.length+" components ("+n("LED")+" LED, "+n("Lever")+" lever), "+res.links+" wired link(s), "+OUT.length.toLocaleString()+" characters"+
+  $("stats").innerHTML=list.length+" components ("+n("LED")+" LED, "+n("Lever")+" lever, "+(n("WiFi")+n("WiFi 4 Bit"))+" WiFi), "+res.links+" wired link(s), "+OUT.length.toLocaleString()+" characters"+
     (res.note?'<br>Note: '+res.note.replace(/[<>&]/g,ch=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[ch])):"")+
     (res.unknown.length?bad("Unavailable component(s) skipped: "+res.unknown.join(", ")):"")+
     res.skipped.map(bad).join("")+
